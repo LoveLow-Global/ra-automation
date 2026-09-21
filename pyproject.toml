@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "appenzeller-automation"
+version = "0.1.0"
+description = "Workflow automation tools for the Appenzeller House RA team: KakaoTalk chatroom setup from a Google Sheet, with Career Yonsei automation planned"
+readme = "README.md"
+requires-python = ">=3.9"
+authors = [{ name = "Jihyung Kim" }]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Operating System :: MacOS",
+]
+# stdlib only on purpose, keep it that way unless a feature really needs more
+dependencies = []
+
+[project.scripts]
+kakao-room = "kakao_room:main"
+
+[tool.setuptools]
+py-modules = ["kakao_room"]

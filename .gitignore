@@ -1,5 +1,5 @@
 debug/
-
 reports/
-
 __pycache__/
+ledger.json
+ledger.tmp

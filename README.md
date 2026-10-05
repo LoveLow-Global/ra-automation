@@ -10,7 +10,9 @@ collects tools that take those chores over.
 
 - `kakao_room.py`: makes a KakaoTalk group chatroom from a Google Sheet of
   (name, KakaoTalk ID). It adds everyone as friends, flags invalid IDs,
-  creates the room, names it, and sends the initial message. Full docs in
+  creates the room, names it, and sends the initial message. New friends are
+  renamed with a program code (`MATH Kim Minsu`) so they can be deleted
+  after the program ends with `cleanup`. Full docs in
   the [KakaoTalk chatroom maker](#kakaotalk-chatroom-maker) section below.
   macOS only.
 
@@ -45,8 +47,10 @@ kakao-room doctor
 
 - `kakao_room.py`: the KakaoTalk chatroom maker, one self-contained script.
 - `pyproject.toml`: packaging metadata and the `kakao-room` entry point.
-- `reports/` and `debug/`: generated at runtime, gitignored on purpose.
-  Reports contain student names and KakaoTalk IDs, never commit them.
+- `tests/`: unit tests for the parts that need no KakaoTalk
+  (`python3 -m unittest discover -s tests`).
+- `reports/`, `debug/` and `ledger.json`: generated at runtime, gitignored on
+  purpose. They contain student names and KakaoTalk IDs, never commit them.
 
 ---
 
@@ -99,10 +103,15 @@ python3 kakao_room.py lookup --sheet "<sheet url>"
 # re-check only the rows that ended as ui_lost in a previous report
 python3 kakao_room.py lookup --retry-from reports/lookup_XXXX.csv
 
-# the whole thing: add friends, create room, send message
-python3 kakao_room.py run --sheet "<sheet url>" \
+# the whole thing: add friends, create room, send message. It asks for the
+# program code (3-4 letters), or pass --tag MATH
+python3 kakao_room.py run --sheet "<sheet url>" --tag CDM \
     --room "CDM Major Info Session" \
     --message "This is the CDM major info session chatroom"
+
+# after the program ends: delete the friends that program added
+python3 kakao_room.py cleanup --tag CDM --dry-run   # just list them
+python3 kakao_room.py cleanup --tag CDM             # type the code to confirm
 ```
 
 Other commands:
@@ -123,6 +132,26 @@ python3 kakao_room.py inspect dump --win 0 --depth 12
 Useful flags: `--limit N` and `--offset N` to batch, `--delay S` between IDs
 (default 3s), `--debug` to save UI dumps on failures, `--yes` to skip the
 confirmation prompt.
+
+## Program codes and deleting friends afterwards
+
+`add` and `run` ask for a 3-4 letter program code (`MATH`, `GARD`, ...). Every
+person who is **newly** added gets their KakaoTalk name changed to
+`<CODE> <their name>` (KakaoTalk limits names to 20 characters, longer ones are
+cut). Anyone who was already your friend is never renamed and never recorded,
+so `cleanup` can never touch them. Each new friend is also saved to
+`ledger.json` the moment they are added.
+
+`cleanup --tag CODE` deletes only people that are in the ledger, were
+successfully renamed, and whose name still matches exactly one friend in your
+list. You must type the code to confirm. Anything doubtful is skipped and
+reported, never guessed: a person whose rename failed, a name shared by two
+friends, a friend you already deleted or renamed yourself. Delete those by hand.
+
+A rename is only done when exactly one friend has that exact name, and it is
+checked in the friends list afterwards. If the rename fails, that person is
+flagged `tag_failed`, left out of the room, and listed for you to invite by
+hand.
 
 ## How invalid IDs are flagged
 
@@ -166,5 +195,11 @@ Exit code is 2 when anything is flagged.
   may see a member-name list until they rename it on their side. If you need
   one shared, guaranteed title, an Open Chat room with an invite link is the
   more standard tool for info sessions.
-- Do not use the machine while `add`, `create`, or `run` is driving the UI.
+- The Edit Info and delete dialogs cannot be read by the accessibility API, so
+  they are found as screen windows and OK is clicked by position, and the name
+  is pasted through the clipboard (typing Korean key by key produces gibberish;
+  your clipboard is restored). Before each such step the app checks the dialog
+  has the expected size and KakaoTalk is in front, otherwise it stops.
+- Do not use the machine while `add`, `create`, `run`, or `cleanup` is driving
+  the UI.
 - Reports contain names and IDs, keep them local.

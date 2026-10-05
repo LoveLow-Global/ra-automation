@@ -14,23 +14,33 @@ Kakao APIs are used. The terminal running this needs:
   System Settings > Privacy & Security > Accessibility  -> enable your terminal
 plus the one-time "control System Events / KakaoTalk" Automation prompts.
 
-Calibrated live against KakaoTalk 26.7.0 (English UI) on 2026-09-07:
-the add-by-ID flow, its found and not-found layouts, and the menu bar.
-The room creation picker was located but not exercised, so its selectors are
-best effort. If a step cannot find its control it stops with an error and
-never guesses, use `inspect dump` plus --debug dumps to extend the KW table.
+Calibrated live against KakaoTalk 26.7.0 (English UI): the add-by-ID flow, its
+found and not-found layouts, the room picker, the friend right-click menu, and
+the Edit Info and delete dialogs (2026-10-05).
+
+Program codes: `add` and `run` ask for a 3-4 letter code (MATH, GARD, ...) and
+rename every NEWLY added friend to "<CODE> <name>". People who were already
+friends are never renamed. Each new friend is also written to ledger.json, and
+`cleanup --tag CODE` deletes exactly those friends after the program ends.
+
+If a step cannot find its control it stops with an error and never guesses,
+use `inspect dump` plus --debug dumps to extend the KW table.
 
 Safe order for a first run:
   python3 kakao_room.py doctor
   python3 kakao_room.py check  --sheet <url>          (no KakaoTalk interaction)
   python3 kakao_room.py lookup --id <a-test-id>       (search only, adds nobody)
   python3 kakao_room.py run    --sheet <url> --room <name> --message <msg>
+After the program is over:
+  python3 kakao_room.py cleanup --tag MATH --dry-run   (list who would go)
+  python3 kakao_room.py cleanup --tag MATH
 """
 
 import argparse
 import csv
 import io
 import json
+import os
 import re
 import subprocess
 import sys
@@ -48,8 +58,17 @@ DEBUG_DIR = HERE / "debug"
 
 NAME_KEYS = ["name", "이름", "성명", "성함"]
 ID_KAKAO_KEYS = ["kakao", "카카오", "카톡"]
-ID_GENERIC_KEYS = ["아이디", "id"]
+# a bare "id" header is only trusted as the KakaoTalk column as a whole word,
+# and never when it is clearly a student or passport number
+ID_WORD_RE = re.compile(r"(?<![a-z0-9])id(?![a-z0-9])")
+ID_EXCLUDE_KEYS = ["student", "학번", "학생", "passport", "여권"]
 ID_RE = re.compile(r"^[a-z0-9._-]{4,20}$")
+
+# program code, 3-4 letters, put in front of the names of people this program
+# adds so they can be found and removed after the program ends
+TAG_RE = re.compile(r"^[A-Z]{3,4}$")
+NAME_MAX = 20  # KakaoTalk's limit for a friend's custom name
+LEDGER = HERE / "ledger.json"
 
 # UI strings, English and Korean. Strings marked (calibrated) were read from
 # the live app. If a flow cannot find a control on your KakaoTalk version,
@@ -64,7 +83,7 @@ KW = {
     # (calibrated) the add button title is "Add Friends"
     "add_btn": ["add friends", "add friend", "친구 추가", "친구추가"],
     "already": ["already a friend", "already added", "already registered",
-                "이미 친구", "이미 등록", "이미 추가"],
+                "already on your friends", "이미 친구", "이미 등록", "이미 추가"],
     "one_to_one": ["1:1 chat", "1:1 채팅", "1:1채팅", "채팅하기"],
     # (calibrated) "Unable to find 'x'" / "The ID does not exist or is
     # non-searchable."
@@ -96,6 +115,8 @@ KEY_RETURN = 36
 KEY_ESC = 53
 KEY_CMD1 = 18
 KEY_CMD2 = 19
+KEY_A = 0
+KEY_V = 9
 
 
 class UIError(RuntimeError):
@@ -548,8 +569,31 @@ function run(argv) {
                    reason: 'no exact name match (' + groups.length +
                            ' partial), skipped for safety' };
         }
+        try {
+          byPath(root, chosen.row.path).actions
+            .byName('AXScrollToVisible').perform();
+          delay(0.3);
+        } catch (e) {}
         const pos = center(byPath(root, chosen.row.path));
         if (!pos) return { ok: false, reason: 'row has no position' };
+        // a click outside the visible list would hit something else
+        let area = null;
+        for (let q = 1; q < chosen.row.path.length; q++) {
+          const pe = byPath(root, chosen.row.path.slice(0, q));
+          if (S(attr(pe, 'AXRole')) === 'AXScrollArea') area = pe;
+        }
+        if (area) {
+          let ap = attr(area, 'AXPosition'), az = attr(area, 'AXSize');
+          if (ap && ap.x !== undefined) ap = [ap.x, ap.y];
+          if (az && az.width !== undefined) az = [az.width, az.height];
+          if (ap && az && ap.length === 2 && az.length === 2 &&
+              (pos[0] < ap[0] || pos[0] > ap[0] + az[0] ||
+               pos[1] < ap[1] || pos[1] > ap[1] + az[1])) {
+            return { ok: false,
+                     reason: 'row is outside the visible picker list, ' +
+                             'skipped for safety' };
+          }
+        }
         proc().frontmost = true;
         function post(type) {
           const ev = $.CGEventCreateMouseEvent($(), type,
@@ -611,6 +655,61 @@ function run(argv) {
           if (i + 1 < n) delay(0.12);
         }
         return true;
+      }
+      case 'right_click': {
+        ObjC.import('CoreGraphics');
+        proc().frontmost = true;
+        function rpost(type, btn) {
+          const ev = $.CGEventCreateMouseEvent($(), type,
+                                               $.CGPointMake(A.x, A.y), btn);
+          $.CGEventPost(0, ev);
+        }
+        rpost(5, 0); delay(0.05); rpost(3, 1); delay(0.05); rpost(4, 1);
+        return true;
+      }
+      case 'popup_menu': {
+        // the context menu of a friend row hangs under the row itself
+        const { root } = scopeOf(A);
+        const el = byPath(root, A.path);
+        function findMenu(e, d) {
+          const ks = kids(e);
+          for (let i = 0; i < ks.length; i++) {
+            if (S(attr(ks[i], 'AXRole')) === 'AXMenu') return ks[i];
+            if (d < 3) { const m = findMenu(ks[i], d + 1); if (m) return m; }
+          }
+          return null;
+        }
+        const menu = findMenu(el, 0);
+        if (!menu) throw new Error('NOMENU no context menu appeared');
+        const items = menu.menuItems();
+        const titles = [];
+        for (let i = 0; i < items.length; i++) {
+          let t = ''; try { t = S(items[i].title()); } catch (e) {}
+          titles.push(t);
+        }
+        if (A.list) return titles;
+        const at = titles.indexOf(A.item);
+        if (at < 0) throw new Error('NOHIT menu has no item ' + A.item);
+        items[at].actions.byName('AXPress').perform();
+        return titles[at];
+      }
+      case 'cg_windows': {
+        // the Edit Info and delete dialogs are invisible to accessibility
+        // but exist as screen windows, so find them by their bounds
+        ObjC.import('CoreGraphics'); ObjC.import('Foundation');
+        const arr = ObjC.deepUnwrap(ObjC.castRefToObject(
+          $.CGWindowListCopyWindowInfo(1, 0)));
+        return arr.filter(function (w) {
+          return w.kCGWindowOwnerName === appName;
+        }).map(function (w) {
+          const b = w.kCGWindowBounds;
+          return { name: S(w.kCGWindowName), layer: w.kCGWindowLayer,
+                   x: b.X, y: b.Y, w: b.Width, h: b.Height };
+        });
+      }
+      case 'front_app': {
+        const f = se.applicationProcesses.whose({ frontmost: true })();
+        return f.length ? S(f[0].name()) : '';
       }
       case 'setattr': {
         const { root } = scopeOf(A);
@@ -754,6 +853,7 @@ class Row:
         self.status = ""
         self.detail = ""
         self.nickname = ""
+        self.tagged = ""
 
 
 def classify_id(raw):
@@ -772,6 +872,12 @@ def classify_id(raw):
     return s, "ok", ""
 
 
+def is_generic_id_header(c):
+    if any(k in c for k in ID_EXCLUDE_KEYS):
+        return False
+    return bool(ID_WORD_RE.search(c)) or "아이디" in c
+
+
 def detect_columns(header, args):
     if args.name_col and args.id_col:
         return args.name_col - 1, args.id_col - 1
@@ -782,7 +888,7 @@ def detect_columns(header, args):
                    if any(k in c for k in ID_KAKAO_KEYS)), None)
     if id_col is None:
         id_col = next((i for i, c in enumerate(low)
-                       if i != name_col and any(k in c for k in ID_GENERIC_KEYS)), None)
+                       if i != name_col and is_generic_id_header(c)), None)
     if args.name_col:
         name_col = args.name_col - 1
     if args.id_col:
@@ -831,7 +937,8 @@ def load_rows(args):
 
 FLAG_STATUSES = {"no_id", "invalid_format", "openchat_link", "phone_number",
                  "not_found", "no_add_button", "add_failed", "ui_lost",
-                 "select_failed", "ambiguous_name"}
+                 "select_failed", "ambiguous_name", "tag_failed", "no_nickname",
+                 "missing", "delete_failed"}
 
 
 def write_report(rows, tag):
@@ -840,9 +947,11 @@ def write_report(rows, tag):
     path = REPORTS / f"{tag}_{ts}.csv"
     with open(path, "w", newline="", encoding="utf-8-sig") as f:
         w = csv.writer(f)
-        w.writerow(["row", "name", "id_raw", "id", "status", "nickname", "detail"])
+        w.writerow(["row", "name", "id_raw", "id", "status", "nickname",
+                    "tagged_name", "detail"])
         for r in rows:
-            w.writerow([r.row, r.name, r.id_raw, r.id, r.status, r.nickname, r.detail])
+            w.writerow([r.row, r.name, r.id_raw, r.id, r.status, r.nickname,
+                        r.tagged, r.detail])
     return path
 
 
@@ -1014,15 +1123,18 @@ def find_id_field(win, root):
 
 
 def pick_nickname(new_entries, kid):
-    skip_groups = ["add_btn", "already", "not_found", "by_id_tab_exact",
-                   "one_to_one"]
+    skip_groups = ["add_btn", "already", "not_found", "one_to_one"]
     for e in new_entries:
         if e["role"] != "AXStaticText":
             continue
         for v in (e["value"].strip(), e["title"].strip()):
-            if not v or len(v) > 30:
+            if not v or len(v) > 60:
                 continue
             if v.lower() == kid.lower():
+                continue
+            # "id" is a mode button label, but only as the whole text, a
+            # name like "David" must not be skipped
+            if equals_any(v, KW["by_id_tab_exact"]):
                 continue
             if any(contains_any(v, KW[g]) for g in skip_groups):
                 continue
@@ -1110,11 +1222,17 @@ def lookup_one(kid, do_add, debug=False):
             except UIError:
                 detail = "added, result screen not verified"
 
+    if status in ("found", "added", "already_friend") and not nickname:
+        note = "profile name not captured"
+        if debug:
+            note += f", dump: {dbg_write('nick_' + kid, after)}"
+        detail = (detail + "; " if detail else "") + note
+
     close_dialog()
     return status, nickname, detail
 
 
-def run_id_pass(rows, do_add, delay, limit, offset, debug):
+def run_id_pass(rows, do_add, delay, limit, offset, debug, tag=None):
     todo = [r for r in rows if r.status == "ok"][offset:]
     if limit:
         todo = todo[:limit]
@@ -1144,6 +1262,8 @@ def run_id_pass(rows, do_add, delay, limit, offset, debug):
                 consec_lost += 1
             else:
                 consec_lost = 0
+                if tag and r.status == "added":
+                    ledger_add(tag, r)
             print(f"  {r.id:<22} -> {r.status}"
                   + (f" ({r.nickname})" if r.nickname else ""))
             done += 1
@@ -1480,6 +1600,386 @@ def send_message(room_spec, message):
     return False
 
 
+# ------------------------------------------- program codes, tagging, cleanup
+
+def normalize_tag(raw):
+    tag = unicodedata.normalize("NFKC", raw or "").strip().upper()
+    if not TAG_RE.fullmatch(tag):
+        raise ValueError("the program code must be 3-4 letters A-Z, "
+                         "like MATH or GARD")
+    return tag
+
+
+def ask_tag(value):
+    if value:
+        try:
+            return normalize_tag(value)
+        except ValueError as e:
+            sys.exit(f"error: {e}")
+    if not sys.stdin.isatty():
+        sys.exit("error: pass --tag CODE (3-4 letters, like MATH)")
+    while True:
+        raw = input("Program code (3-4 letters, e.g. MATH or GARD): ")
+        try:
+            return normalize_tag(raw)
+        except ValueError as e:
+            print(f"  {e}")
+
+
+def tagged_name(tag, nickname):
+    name = unicodedata.normalize("NFC", nickname).strip()
+    return f"{tag} {name}"[:NAME_MAX].rstrip()
+
+
+def same_name(a, b):
+    return unicodedata.normalize("NFC", a).strip() == \
+        unicodedata.normalize("NFC", b).strip()
+
+
+def load_ledger():
+    if not LEDGER.exists():
+        return []
+    try:
+        data = json.loads(LEDGER.read_text(encoding="utf-8"))
+    except ValueError:
+        data = None
+    if not isinstance(data, list):
+        sys.exit(f"error: {LEDGER} is not a valid ledger, fix or move it "
+                 "before continuing")
+    return data
+
+
+def save_ledger(entries):
+    tmp = LEDGER.with_suffix(".tmp")
+    tmp.write_text(json.dumps(entries, ensure_ascii=False, indent=1),
+                   encoding="utf-8")
+    tmp.replace(LEDGER)
+
+
+def ledger_add(tag, r):
+    """Remember a person this program added, the moment they are added."""
+    entries = load_ledger()
+    for e in entries:
+        if e["tag"] == tag and e["id"] == r.id and not e.get("deleted_at"):
+            e["nickname"] = r.nickname
+            break
+    else:
+        entries.append({"tag": tag, "id": r.id, "name": r.name,
+                        "nickname": r.nickname, "tagged_name": "",
+                        "renamed": False,
+                        "added_at": datetime.now().isoformat(timespec="seconds"),
+                        "deleted_at": ""})
+    save_ledger(entries)
+
+
+def ledger_update(tag, kid, **fields):
+    entries = load_ledger()
+    for e in entries:
+        if e["tag"] == tag and e["id"] == kid and not e.get("deleted_at"):
+            e.update(fields)
+    save_ledger(entries)
+
+
+def front_is_kakao():
+    return ui("front_app") == APP_NAME
+
+
+def friends_search_field(mw):
+    close_leftover_popovers(mw)
+    ui("raise_win", win=mw)
+    time.sleep(0.3)
+    ui("key", code=KEY_CMD1, mods=["command down"])
+    time.sleep(0.5)
+    for _ in range(2):
+        hits = ui("find", win=mw, maxNodes=150,
+                  sel={"roles": ["AXTextField"], "depth": 1})["hits"]
+        if hits and contains_any(hits[0]["ph"] + " " + hits[0]["desc"],
+                                 ["search", "검색"]):
+            return hits[0]["path"]
+        btns = ui("find", win=mw, maxNodes=150,
+                  sel={"roles": ["AXButton"], "re": "^search$",
+                       "fields": ["desc"], "depth": 1})["hits"]
+        if not btns:
+            break
+        ui("click", win=mw, path=btns[0]["path"])
+        time.sleep(0.6)
+    raise UIError("Friends search field not found, run 'inspect dump' to "
+                  "calibrate")
+
+
+def friend_rows(query):
+    """Filter the Friends tab by query. Returns (win, list path, rows), rows
+    being real friend entries only (headers are dropped). Element indices
+    shift between sessions, so everything is found by role, never by index."""
+    mw = main_win()
+    fld = friends_search_field(mw)
+    ui("setvalue", win=mw, path=fld, text=query)
+    time.sleep(1.3)
+    areas = ui("find", win=mw, maxNodes=150,
+               sel={"roles": ["AXScrollArea"], "depth": 1})["hits"]
+    if not areas:
+        raise UIError("friend list not found")
+    sa = areas[0]["path"]
+    ents = ui("dump", win=mw, root=sa, depth=5, maxNodes=1500, childCap=300)
+    cells = {}
+    for e in ents:
+        p = e["path"]
+        if len(p) == 4 and p[0] == 0:
+            cells.setdefault(p[1], []).append(e)
+    rows = []
+    for r in sorted(cells):
+        items = sorted(cells[r], key=lambda e: e["path"][3])
+        if not any(e["role"] == "AXButton" and e["desc"] == "Profile"
+                   for e in items):
+            continue
+        name = next((e["value"].strip() for e in items
+                     if e["role"] == "AXStaticText" and e["value"].strip()), "")
+        rows.append({"row": [0, r], "cell": [0, r, 0], "name": name})
+    return mw, sa, rows
+
+
+def exact_rows(rows, name):
+    return [r for r in rows if same_name(r["name"], name)]
+
+
+def cg_windows():
+    return ui("cg_windows")
+
+
+# dialog windows carry a soft shadow around the visible card
+SHADOW_X = 14
+SHADOW_Y = 15
+
+
+def new_dialog(before, timeout=6):
+    """The new window that appeared, once its bounds stop changing (it
+    animates open)."""
+    key = lambda w: (w["x"], w["y"], w["w"], w["h"])
+    seen = {key(w) for w in before}
+    deadline = time.time() + timeout
+    last = None
+    while time.time() < deadline:
+        time.sleep(0.5)
+        fresh = [w for w in cg_windows() if key(w) not in seen]
+        cur = max(fresh, key=lambda w: w["w"] * w["h"]) if fresh else None
+        if cur is not None and last is not None and key(cur) == key(last):
+            return cur
+        last = cur
+    return None
+
+
+def dismiss_dialog(before):
+    """Esc a dialog left open by a failed step. Esc only goes out when a new
+    window really exists, never to the bare main window."""
+    try:
+        key = lambda w: (w["x"], w["y"], w["w"], w["h"])
+        seen = {key(w) for w in before}
+        if any(key(w) not in seen for w in cg_windows()):
+            ui("key", code=KEY_ESC)
+            time.sleep(0.4)
+        recover_main_window()
+    except UIError:
+        pass
+
+
+def open_row_menu(mw, sa, row, item):
+    pos = ui("pos", win=mw, root=sa, path=row["cell"])
+    ui("raise_win", win=mw)
+    time.sleep(0.3)
+    ui("right_click", x=pos[0], y=pos[1])
+    time.sleep(0.9)
+    return ui("popup_menu", win=mw, root=sa, path=row["row"], item=item)
+
+
+def paste_replace(text):
+    """Replace the focused field's text. Korean cannot be typed key by key
+    (it comes out as gibberish), so it goes through the clipboard, which is
+    put back afterwards."""
+    env = dict(os.environ, LC_ALL="en_US.UTF-8")
+    old = subprocess.run(["pbpaste"], capture_output=True, env=env).stdout
+    try:
+        subprocess.run(["pbcopy"], input=text.encode("utf-8"), check=True,
+                       env=env)
+        ui("key", code=KEY_A, mods=["command down"])
+        time.sleep(0.2)
+        ui("key", code=KEY_V, mods=["command down"])
+        time.sleep(0.5)
+    finally:
+        subprocess.run(["pbcopy"], input=old, env=env)
+
+
+def rename_friend(mw, sa, row, new_name):
+    """Right-click > Edit info, set the name, click OK. The dialog cannot be
+    read, so it is only used when it is found with the expected size, and
+    nothing is typed unless KakaoTalk is the frontmost app."""
+    before = cg_windows()
+    try:
+        open_row_menu(mw, sa, row, "Edit info")
+        dlg = new_dialog(before)
+        if dlg is None or not (280 <= dlg["w"] <= 380 and 340 <= dlg["h"] <= 440):
+            raise UIError("the Edit Info dialog was not found where expected")
+        if not front_is_kakao():
+            raise UIError("KakaoTalk is not the frontmost app, not typing")
+        cx = dlg["x"] + dlg["w"] / 2
+        ui("mouse_click", x=cx, y=dlg["y"] + SHADOW_Y + 73)  # the name field
+        time.sleep(0.3)
+        if not front_is_kakao():
+            raise UIError("KakaoTalk is not the frontmost app, not typing")
+        paste_replace(new_name)
+        ui("mouse_click", x=cx,
+           y=dlg["y"] + dlg["h"] - SHADOW_Y - 33)             # OK
+        time.sleep(1.2)
+    except UIError:
+        dismiss_dialog(before)
+        raise
+
+
+def delete_friend(mw, sa, row):
+    """Right-click > Delete, confirm with OK."""
+    before = cg_windows()
+    try:
+        open_row_menu(mw, sa, row, "Delete")
+        dlg = new_dialog(before)
+        if dlg is None or not (240 <= dlg["w"] <= 340 and 190 <= dlg["h"] <= 270):
+            raise UIError("the delete confirmation was not found where expected")
+        if not front_is_kakao():
+            raise UIError("KakaoTalk is not the frontmost app, not clicking")
+        ui("mouse_click",
+           x=dlg["x"] + SHADOW_X + (dlg["w"] - 2 * SHADOW_X) * 0.714,
+           y=dlg["y"] + dlg["h"] - SHADOW_Y - 38)
+        time.sleep(1.2)
+    except UIError:
+        dismiss_dialog(before)
+        raise
+
+
+def tag_one(nickname, target):
+    """Rename one new friend. Only renames when exactly one friend has this
+    exact name, so an existing friend with the same name can never be hit.
+    Returns (ok, reason)."""
+    mw, sa, rows = friend_rows(nickname)
+    exact = exact_rows(rows, nickname)
+    if not exact:
+        return False, "not found in the friends list by exact name"
+    if len(exact) > 1:
+        return False, (f"{len(exact)} friends share the exact name "
+                       f"'{nickname}', not renamed")
+    rename_friend(mw, sa, exact[0], target)
+    _, _, after = friend_rows(target)
+    if len(exact_rows(after, target)) != 1:
+        return False, "rename could not be verified in the friends list"
+    return True, ""
+
+
+def tag_new_friends(rows, tag, delay, debug=False):
+    todo = [r for r in rows if r.status == "added" and not r.tagged]
+    if not todo:
+        return rows
+    print(f"\nrenaming {len(todo)} new friends to '{tag} <name>' "
+          "(people who were already friends are left alone)\n")
+    consec = 0
+    stopped = False
+    ensure_ready()
+    for r in todo:
+        if stopped:
+            r.status = "tag_failed"
+            r.detail = "not renamed, tagging stopped early; rename by hand"
+            continue
+        if not r.nickname:
+            r.status = "tag_failed"
+            r.detail = ("added, but no profile name was captured so it was "
+                        f"not renamed; rename it to start with {tag} by hand")
+            print(f"  {r.id:<22} -> tag_failed (no name)")
+            continue
+        target = tagged_name(tag, r.nickname)
+        try:
+            ok, why = tag_one(r.nickname, target)
+        except RestrictedError:
+            raise
+        except UIError as e:
+            ok, why = False, str(e)[:120]
+            recover_main_window()
+        if ok:
+            r.tagged = target
+            ledger_update(tag, r.id, tagged_name=target, renamed=True,
+                          nickname=r.nickname)
+            consec = 0
+            print(f"  {r.id:<22} -> {target}")
+        else:
+            r.status = "tag_failed"
+            r.detail = why + "; rename it by hand if you want it tracked"
+            consec += 1
+            print(f"  {r.id:<22} -> tag_failed ({why})")
+            if consec >= 3:
+                print("\nstopping the renaming: 3 in a row failed. Rename the "
+                      "rest by hand.", file=sys.stderr)
+                stopped = True
+        time.sleep(delay)
+    return rows
+
+
+def cmd_cleanup(args):
+    tag = ask_tag(args.tag)
+    entries = [e for e in load_ledger()
+               if e["tag"] == tag and not e.get("deleted_at")]
+    if not entries:
+        sys.exit(f"nothing recorded for {tag}, nothing to delete")
+    ready = [e for e in entries if e.get("renamed") and e.get("tagged_name")]
+    manual = [e for e in entries if e not in ready]
+    print(f"program {tag}: {len(ready)} friends can be deleted")
+    for e in ready:
+        print(f"  {e['tagged_name']:<22} ({e['id']})")
+    if manual:
+        print(f"\n{len(manual)} were added by this program but never "
+              "renamed, they are NOT touched, delete them by hand:")
+        for e in manual:
+            print(f"  {e['name']:<22} ({e['id']})")
+    if args.dry_run or not ready:
+        return
+    if not args.yes:
+        if input(f"\nType {tag} to delete these {len(ready)} friends: "
+                 ).strip().upper() != tag:
+            sys.exit("aborted")
+    rows = []
+    ensure_ready()
+    for i, e in enumerate(ready, start=1):
+        r = Row(i, e["name"], e["id"])
+        r.id, r.nickname, r.tagged = e["id"], e["nickname"], e["tagged_name"]
+        rows.append(r)
+        name = e["tagged_name"]
+        try:
+            if not name.startswith(tag + " "):
+                raise UIError("recorded name does not start with the code")
+            mw, sa, found = friend_rows(name)
+            exact = exact_rows(found, name)
+            if not exact:
+                r.status = "missing"
+                r.detail = ("no friend has this exact name, already deleted "
+                            "or renamed by you; left alone")
+            elif len(exact) > 1:
+                r.status = "delete_failed"
+                r.detail = f"{len(exact)} friends share this exact name, skipped"
+            else:
+                delete_friend(mw, sa, exact[0])
+                _, _, left = friend_rows(name)
+                if exact_rows(left, name):
+                    r.status = "delete_failed"
+                    r.detail = "still in the friends list after deleting"
+                else:
+                    r.status = "deleted"
+                    ledger_update(tag, e["id"],
+                                  deleted_at=datetime.now().isoformat(
+                                      timespec="seconds"))
+        except RestrictedError:
+            raise
+        except UIError as err:
+            r.status, r.detail = "delete_failed", str(err)[:120]
+            recover_main_window()
+        print(f"  {name:<22} -> {r.status}")
+        time.sleep(args.delay)
+    sys.exit(print_summary(rows, write_report(rows, "cleanup"), True))
+
+
 # ------------------------------------------------------------- subcommands
 
 def cmd_check(args):
@@ -1546,21 +2046,22 @@ def rows_from_report(path):
             r = Row(int(rec["row"]), rec["name"], rec["id_raw"])
             r.id, r.status = rec["id"], rec["status"]
             r.nickname, r.detail = rec["nickname"], rec["detail"]
+            r.tagged = rec.get("tagged_name", "")
             rows.append(r)
     return rows
 
 
-def load_or_retry(args):
+def load_or_retry(args, retry_statuses=("ui_lost", "add_failed")):
     if getattr(args, "retry_from", None):
         rows = rows_from_report(args.retry_from)
         n = 0
         for r in rows:
-            if r.status in ("ui_lost", "add_failed"):
+            if r.status in retry_statuses:
                 r.status, r.detail, n = "ok", "", n + 1
         if not n:
-            sys.exit("error: that report has no ui_lost or add_failed "
-                     "rows to retry")
-        print(f"retrying {n} ui_lost or add_failed rows from "
+            sys.exit("error: that report has no rows to retry "
+                     f"({', '.join(retry_statuses)})")
+        print(f"retrying {n} {'/'.join(retry_statuses)} rows from "
               f"{args.retry_from}, other rows are kept as they are")
         return rows
     rows, _ = load_rows(args)
@@ -1574,18 +2075,30 @@ def cmd_lookup(args):
 
 
 def cmd_add(args):
-    rows = load_or_retry(args)
+    tag = ask_tag(args.tag)
+    rows = load_or_retry(args, ("ui_lost", "add_failed", "found"))
     n = len([r for r in rows if r.status == "ok"])
-    confirm(f"This will ADD up to {n} people as KakaoTalk friends.", args.yes)
-    rows = run_id_pass(rows, True, args.delay, args.limit, args.offset, args.debug)
+    confirm(f"This will ADD up to {n} people as KakaoTalk friends and rename "
+            f"each NEW one to '{tag} <name>'.", args.yes)
+    rows = run_id_pass(rows, True, args.delay, args.limit, args.offset,
+                       args.debug, tag)
+    rows = tag_new_friends(rows, tag, args.delay, args.debug)
     sys.exit(print_summary(rows, write_report(rows, "add")))
 
 
 def members_from_rows(rows):
+    """People to put in the room, by the name the picker shows. Someone whose
+    profile name was never captured is never searched by the sheet name, that
+    could pick a different person, so they are flagged for a manual invite."""
     out = []
     for r in rows:
         if r.status in ("added", "already_friend"):
-            out.append((r.nickname or r.name, r.id))
+            name = r.tagged or r.nickname
+            if not name:
+                r.status = "no_nickname"
+                r.detail = "profile name unknown, invite this person by hand"
+                continue
+            out.append((name, r.id))
     return out
 
 
@@ -1624,15 +2137,19 @@ def finish_create(rows, res, room):
 
 
 def cmd_run(args):
+    tag = ask_tag(args.tag)
     rows, hdr = load_rows(args)
+    print(f"columns detected: name='{hdr[0]}', id='{hdr[1]}'")
     n = len([r for r in rows if r.status == "ok"])
     pre_flagged = [r for r in rows if r.status in FLAG_STATUSES]
-    plan = (f"Plan: add {n} IDs as friends, create chatroom '{args.room}', "
-            f"send the initial message.")
+    plan = (f"Plan: add {n} IDs as friends (new ones renamed '{tag} <name>'), "
+            f"create chatroom '{args.room}', send the initial message.")
     if pre_flagged:
         plan += f"\n{len(pre_flagged)} rows are already flagged and will be skipped."
     confirm(plan, args.yes)
-    rows = run_id_pass(rows, True, args.delay, args.limit, args.offset, args.debug)
+    rows = run_id_pass(rows, True, args.delay, args.limit, args.offset,
+                       args.debug, tag)
+    rows = tag_new_friends(rows, tag, args.delay, args.debug)
     members = members_from_rows(rows)
     if not members:
         print("\nnobody was added, skipping room creation")
@@ -1696,8 +2213,9 @@ def main():
     add_source(sp, with_id=True)
     add_pace(sp)
     sp.add_argument("--retry-from",
-                    help="re-run only the ui_lost rows of a previous report CSV")
+                    help="re-run the ui_lost, add_failed and found rows of a previous report CSV")
     sp.add_argument("--yes", action="store_true", help="skip confirmation")
+    sp.add_argument("--tag", help="program code, 3-4 letters (asked if omitted)")
     sp.set_defaults(fn=cmd_add)
 
     sp = sub.add_parser("create", help="create the room from an add/run report")
@@ -1714,7 +2232,17 @@ def main():
     sp.add_argument("--room", required=True, help="chatroom name")
     sp.add_argument("--message", required=True, help="initial message")
     sp.add_argument("--yes", action="store_true")
+    sp.add_argument("--tag", help="program code, 3-4 letters (asked if omitted)")
     sp.set_defaults(fn=cmd_run)
+
+    sp = sub.add_parser("cleanup", help="delete the friends a program added, "
+                                        "after the program ends")
+    sp.add_argument("--tag", help="program code (asked if omitted)")
+    sp.add_argument("--dry-run", action="store_true",
+                    help="only list who would be deleted")
+    sp.add_argument("--delay", type=float, default=3.0)
+    sp.add_argument("--yes", action="store_true", help="skip confirmation")
+    sp.set_defaults(fn=cmd_cleanup)
 
     args = p.parse_args()
     APP_NAME = args.app

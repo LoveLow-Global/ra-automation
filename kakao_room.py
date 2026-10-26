@@ -1511,7 +1511,7 @@ def create_room(members, room_name, message, debug=False):
     except UIError:
         named = False
 
-    room_spec = wait_room_window(titles_before, room_name)
+    room_spec = wait_room_window(titles_before, room_name, debug)
     if room_spec is None:
         return {"selection": selection, "named": named, "sent": False,
                 "note": "could not identify the new chatroom window, the room "
@@ -1523,17 +1523,32 @@ def create_room(members, room_name, message, debug=False):
     return {"selection": selection, "named": named, "sent": sent, "note": ""}
 
 
-def wait_room_window(titles_before, room_name):
-    """Only accept a window that did not exist before, or one titled like the
-    room, so the message can never land in some other open chat."""
-    deadline = time.time() + 10
+def wait_room_window(titles_before, room_name, debug=False):
+    """Only accept a window that did not exist before, so the message can
+    never land in some other open chat, not even an old room with the same
+    name. Big rooms take a while to open, so wait up to 30s."""
+    deadline = time.time() + 30
+    seen = []
     while time.time() < deadline:
-        for grp in ui("find_all", maxNodes=800,
-                      sel={"roles": ["AXTextArea"], "depth": 10}):
-            t = grp["title"]
-            if t and (t not in titles_before or t == room_name):
-                return {"re": f"^{re.escape(t)}$", "titleOnly": True}
+        for w in ui("windows"):
+            t = w["title"]
+            if not t or t == APP_NAME or t in titles_before:
+                continue
+            seen.append(t)
+            spec = {"re": f"^{re.escape(t)}$", "titleOnly": True}
+            try:
+                areas = ui("find", win=spec, maxNodes=1500,
+                           sel={"roles": ["AXTextArea"], "depth": 14,
+                                "cap": 1500})["hits"]
+            except UIError:
+                continue
+            if areas:
+                return spec
         time.sleep(0.8)
+    if debug:
+        dbg_write("room_window_missing", {"before": titles_before,
+                                          "seen": seen,
+                                          "now": window_titles()})
     return None
 
 

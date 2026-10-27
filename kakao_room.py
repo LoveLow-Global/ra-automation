@@ -1451,6 +1451,7 @@ def create_room(members, room_name, message, debug=False):
 
     selection = {}
     n_selected = picker_selected_count(win, root) or 0
+    consec_fail = 0
     for name, kid in members:
         err = None
         for attempt in (1, 2):
@@ -1480,20 +1481,39 @@ def create_room(members, room_name, message, debug=False):
                 except UIError:
                     pass
         print(f"  {name[:20]:<20} -> {selection[kid]}")
+        if selection[kid].startswith("select_failed"):
+            consec_fail += 1
+            if consec_fail >= 5:
+                close_dialog()
+                raise UIError("5 selections in a row failed, stopping before "
+                              "creating a room. Is the KakaoTalk window still "
+                              "open and unlocked?")
+        else:
+            consec_fail = 0
     picked = sum(1 for v in selection.values() if v.startswith("selected"))
     if not picked:
         close_dialog()
         raise UIError("nobody could be selected in the picker, room not created")
 
-    if root is not None:
-        root = find_popover(win) or root
-    ok = pick_confirm_button(win, root)
+    # with many people selected the popover re-lays itself out and element
+    # paths go stale, so find the confirm button fresh on every attempt
     ok_pos = None
-    try:
-        ok_pos = ui("pos", win=win, root=root, path=ok["path"])
-    except UIError:
-        pass
-    ui("click", win=win, root=root, path=ok["path"])
+    for attempt in (1, 2, 3):
+        try:
+            if root is not None:
+                root = find_popover(win) or root
+            ok = pick_confirm_button(win, root)
+            ok_pos = None
+            try:
+                ok_pos = ui("pos", win=win, root=root, path=ok["path"])
+            except UIError:
+                pass
+            ui("click", win=win, root=root, path=ok["path"])
+            break
+        except UIError:
+            if attempt == 3:
+                raise
+            time.sleep(1.0)
     time.sleep(1.0)
     try:
         f2 = ui("find", win=win, root=root,

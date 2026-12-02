@@ -1443,6 +1443,29 @@ def finish_group_setup(room_name, debug=False):
     return named
 
 
+def fill_group_dialog(before, room_name):
+    """The 'Set Group Chatroom Information' dialog that follows Next cannot be
+    read by accessibility, so it is found as a screen window, the name is
+    pasted into its field and OK is clicked by position. Returns False when
+    no dialog of the expected size shows up."""
+    dlg = new_dialog(before, timeout=8)
+    if dlg is None or not (300 <= dlg["w"] <= 360 and 450 <= dlg["h"] <= 560):
+        return False
+    if not front_is_kakao():
+        raise UIError("KakaoTalk is not the frontmost app, not typing")
+    cx = dlg["x"] + dlg["w"] / 2
+    ui("mouse_click", x=cx, y=dlg["y"] + 213)                 # the name field
+    time.sleep(0.3)
+    if not front_is_kakao():
+        raise UIError("KakaoTalk is not the frontmost app, not typing")
+    paste_replace(room_name)
+    ui("mouse_click",
+       x=dlg["x"] + SHADOW_X + (dlg["w"] - 2 * SHADOW_X) * 0.72,
+       y=dlg["y"] + dlg["h"] - SHADOW_Y - 34)                 # OK
+    time.sleep(1.5)
+    return True
+
+
 def create_room(members, room_name, message, debug=False):
     """members: list of (display_name, id). Returns a result dict."""
     ensure_ready()
@@ -1498,6 +1521,7 @@ def create_room(members, room_name, message, debug=False):
     # with many people selected the popover re-lays itself out and element
     # paths go stale, so find the confirm button fresh on every attempt
     ok_pos = None
+    before_win = cg_windows()
     for attempt in (1, 2, 3):
         try:
             if root is not None:
@@ -1526,10 +1550,16 @@ def create_room(members, room_name, message, debug=False):
         ui("mouse_click", x=ok_pos[0], y=ok_pos[1])
         time.sleep(1.0)
 
+    named = False
     try:
-        named = finish_group_setup(room_name, debug)
+        named = fill_group_dialog(before_win, room_name)
     except UIError:
         named = False
+    if not named:
+        try:
+            named = finish_group_setup(room_name, debug)
+        except UIError:
+            named = False
 
     room_spec = wait_room_window(titles_before, room_name, debug)
     if room_spec is None:
